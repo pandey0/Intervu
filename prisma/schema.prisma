@@ -1,0 +1,317 @@
+// 1. CONFIGURATION
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// 2. ENUMS (Strict Typing)
+enum Role {
+  SUPER_ADMIN // Owner of the SaaS Subscription
+  GLOBAL_ADMIN // Head of HR
+  HR           // Recruiter / Program Manager
+}
+
+enum InterviewStatus {
+  SCHEDULED
+  COMPLETED
+  CANCELLED_BY_CANDIDATE
+  CANCELLED_BY_PANELIST
+  NO_SHOW_CANDIDATE
+  NO_SHOW_PANELIST
+  NEEDS_RESCHEDULE
+}
+
+enum CandidateStatus {
+  DRAFT          // Uploaded but not verified
+  AI_REJECTED    // Filtered out by AI
+  SCREENING      // Human reviewing
+  ROUND_1_READY  // Ready to book Round 1
+  ROUND_1_DONE
+  ROUND_2_READY
+  ROUND_2_DONE
+  FINAL_ROUND
+  OFFERED
+  REJECTED
+}
+// 1. NEXTAUTH MODELS (Standard)
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String? @db.Text
+  access_token      String? @db.Text
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String? @db.Text
+  session_state     String?
+ 
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+ 
+  @@unique([provider, providerAccountId])
+  @@map("accounts")
+}
+ 
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+ 
+  @@map("sessions")
+}
+
+model VerificationToken {
+  identifier String
+  token      String   @unique
+  expires    DateTime
+ 
+  @@unique([identifier, token])
+  @@map("verification_tokens")
+}
+// 3. CORE IDENTITY (Multi-Tenant SaaS Layer)
+
+model Organization {
+  id            String   @id @default(cuid())
+  name          String
+  // Microsoft Tenant ID for SSO enforcement
+  msTenantId    String?  @unique 
+  createdAt     DateTime @default(now())
+  
+  users         User[]
+  programs      Program[]
+  invites       Invite[]
+
+  @@map("organizations")
+}
+
+// The "Operators" - People who LOG IN to the dashboard
+model User {
+  id            String    @id @default(cuid())
+  name          String?
+  email         String    @unique
+  emailVerified DateTime?
+  image         String?
+  
+  role          Role      @default(HR)
+  
+  // Organization is OPTIONAL during signup
+  organizationId String?  
+  organization   Organization? @relation(fields: [organizationId], references: [id])
+  
+  // Auth Relations
+  accounts      Account[]
+  sessions      Session[]
+  
+  // App Relations
+  managedPrograms ProgramManager[] 
+
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  @@map("users")
+}
+// 4. THE HIRING ENGINE (Program Hierarchy)
+
+model Program {
+  id             String   @id @default(cuid())
+  title          String   // e.g., "Senior React Engineer Q1"
+  jobDescription String   @db.Text // Used for AI Context
+  
+  // AI Config
+  aiStrictness   String   @default("MEDIUM") // LOW, MEDIUM, HIGH
+
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id])
+
+  // Relations
+  managers       ProgramManager[]
+  rounds         Round[]
+  candidates     Candidate[]
+  
+  // Program-wide Panelist Pool (Panelists invited to this program)
+  panelists      ProgramPanelist[] 
+
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@map("programs")
+}
+
+// Join table for HRs managing a Program
+model ProgramManager {
+  id        String  @id @default(cuid())
+  userId    String
+  user      User    @relation(fields: [userId], references: [id])
+  programId String
+  program   Program @relation(fields: [programId], references: [id])
+
+  @@unique([userId, programId])
+  @@map("program_managers")
+}
+
+// 5. THE "HEADLESS" ACTORS (No Login, Magic Links Only)
+
+model Panelist {
+  id             String   @id @default(cuid())
+  name           String
+  email          String   @unique
+  
+  // Identity
+  linkedInUrl    String?
+  expertise      String[] // ["React", "System Design"]
+  
+  // Relations
+  programs       ProgramPanelist[]
+  interviews     Interview[] // Interviews they are assigned to
+  
+  createdAt      DateTime @default(now())
+
+  @@map("panelists")
+}
+
+// Linking Panelists to Programs + AVAILABILITY POOL
+model ProgramPanelist {
+  id             String   @id @default(cuid())
+  programId      String
+  program        Program  @relation(fields: [programId], references: [id])
+  panelistId     String
+  panelist       Panelist @relation(fields: [panelistId], references: [id])
+  
+  // The "Magic Link" token for them to manage availability
+  accessToken    String   @unique @default(cuid()) 
+  
+  // POOLED AVAILABILITY for this specific program
+  // Stored as JSON: ["2026-02-01T10:00:00Z", "2026-02-01T14:00:00Z"]
+  availableSlots Json     @default("[]") 
+  
+  isShadow       Boolean  @default(false) // If true, they are backup only
+
+  @@unique([programId, panelistId])
+  @@map("program_panelists")
+}
+
+// 6. CANDIDATES & INTELLIGENCE
+
+model Candidate {
+  id             String          @id @default(cuid())
+  name           String
+  email          String
+  resumeUrl      String?         // <-- CHANGE: Make this optional (String?)
+  
+  // AI INTELLIGENCE LAYER
+  resumeText     String?         @db.Text 
+  aiMatchScore   Int?            
+  aiSummary      Json?           
+  
+  status         CandidateStatus @default(DRAFT)
+  
+  programId      String
+  program        Program         @relation(fields: [programId], references: [id])
+  
+  interviews     Interview[]
+
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt  // <-- ADD THIS LINE
+  
+  @@map("candidates")
+}
+
+// 7. THE SCHEDULING CORE (Dynamic Rounds)
+
+model Round {
+  id              String   @id @default(cuid())
+  programId       String
+  program         Program  @relation(fields: [programId], references: [id])
+
+  // DYNAMIC CONFIGURATION
+  name            String   // "Round 1: Coding"
+  order           Int      // 1
+  durationMinutes Int      // 45, 60, 90 (Crucial for blocking calendar)
+  
+  description     String?  // Instructions for Panelist
+  rubric          Json?    // Scorecard Template
+  
+  interviews      Interview[]
+  
+  // Specific Panelist constraints can be added here if needed
+  // e.g. "Only Senior Devs for Round 2"
+
+  @@unique([programId, order])
+  @@map("rounds")
+}
+
+model Interview {
+  id             String          @id @default(cuid())
+  
+  // Relations
+  candidateId    String
+  candidate      Candidate       @relation(fields: [candidateId], references: [id])
+  roundId        String
+  round          Round           @relation(fields: [roundId], references: [id])
+  
+  // The Assigned Panelist (Nullable until booked)
+  panelistId     String?         
+  panelist       Panelist?       @relation(fields: [panelistId], references: [id])
+
+  // Booking Details
+  startTime      DateTime
+  endTime        DateTime
+  meetingLink    String?         // Microsoft Teams Link
+  graphEventId   String?         // Outlook Event ID (for cancellation)
+  
+  status         InterviewStatus @default(SCHEDULED)
+  
+  // Post-Interview Data
+  feedback       Json?           // { "score": 8, "notes": "...", "verdict": "HIRE" }
+  cancelReason   String?
+  
+  // RACE CONDITION HANDLING
+  // We increment this on every write. If DB version != Client version, fail.
+  version        Int             @default(0) 
+
+  createdAt      DateTime        @default(now())
+  incidents      Incident[]
+
+  @@map("interviews")
+}
+
+// 8. INFRASTRUCTURE
+
+model Invite {
+  id             String   @id @default(cuid())
+  email          String
+  role           Role
+  organizationId String
+  organization   Organization @relation(fields: [organizationId], references: [id])
+  
+  token          String   @unique
+  expiresAt      DateTime
+  
+  createdAt      DateTime @default(now())
+
+  @@map("invites")
+}
+
+// Tracks issues (No-shows, technical errors)
+model Incident {
+  id             String   @id @default(cuid())
+  interviewId    String
+  interview      Interview @relation(fields: [interviewId], references: [id])
+  
+  type           String   // "NO_SHOW", "TECH_FAIL"
+  description    String
+  resolved       Boolean  @default(false)
+  
+  createdAt      DateTime @default(now())
+  
+
+  @@map("incidents")
+}
